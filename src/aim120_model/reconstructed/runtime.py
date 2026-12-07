@@ -16,7 +16,7 @@ from .types import BodyState,IlluminatorState,SceneSnapshot,SignalSource
 from .infrared import InfraredSeeker,emission_profile
 from .sarh import SemiActiveSeeker
 from .active import ActiveSeeker
-from .aircraft_infrared import AircraftInfraredSignature,AircraftEngineState
+from .aircraft_infrared import AircraftInfraredSignature,AircraftEngineState,NativeAircraftInfraredSignature
 from ..surface_runtime import ScenarioTarget
 from ..aerodynamics import quaternion_from_pitch_yaw
 
@@ -52,14 +52,19 @@ class ForwardScene:
         self.thermal=None;self.thermal_provenance=None;self.target_ir={}
         if params.rocket.get('guidanceType')=='optical':
             source=config.get('infrared_source','explicit_bands')
-            if source=='legacy_fm_approximation':
-                if 'target_ir' in config:raise ValueError('Choose target_ir or legacy_fm_approximation, not both')
-                if not self.aircraft:raise ValueError('Legacy FM approximation needs target_aircraft')
+            if source in ('legacy_fm_approximation','native_fm_structure'):
+                if 'target_ir' in config:raise ValueError('Choose target_ir or an FM heat-source producer, not both')
+                if not self.aircraft:raise ValueError('FM heat-source producers need target_aircraft')
                 engine=config.get('target_engine')
                 required=('throttle','afterburner','running')
                 if not isinstance(engine,dict) or any(k not in engine for k in required):
-                    raise ValueError('Legacy FM IR needs explicit target_engine.throttle, target_engine.afterburner and target_engine.running')
-                self.thermal=AircraftInfraredSignature(self.aircraft,engine_state=AircraftEngineState(**engine))
+                    raise ValueError('FM IR needs explicit target_engine.throttle, target_engine.afterburner and target_engine.running')
+                state=AircraftEngineState(**{k:engine[k] for k in required})
+                if source=='legacy_fm_approximation':
+                    self.thermal=AircraftInfraredSignature(self.aircraft,engine_state=state)
+                else:
+                    self.thermal=NativeAircraftInfraredSignature(self.aircraft,engine_state=state,
+                        afterburner_type=engine.get('afterburner_type',3))
                 self.thermal_provenance=self.thermal.provenance
             elif source=='explicit_bands':
                 if 'target_ir' not in config:
@@ -70,7 +75,7 @@ class ForwardScene:
                 self.target_ir={int(k):v for k,v in config['target_ir'].items()}
                 self.thermal_provenance=dict(kind='explicit_scene_signature',contract='directional signature / C0 before propagation',
                     C0=24034.501953125,producer='caller supplied; not inferred from aircraft throttle or reference engine')
-            else:raise ValueError('infrared_source must be explicit_bands or legacy_fm_approximation')
+            else:raise ValueError('infrared_source must be explicit_bands, legacy_fm_approximation or native_fm_structure')
         self.flare_specs={}
         for row in config.get('flares',[]):
             name=row['weapon'];doc=read('raw/'+name+'.blk')
@@ -118,7 +123,16 @@ class ForwardScene:
             envelope=emission_profile(age,(0.,*profile))
             emission={int(k[8:]):v*envelope for k,v in signature.items() if k.startswith('emission') and k[8:].isdigit()}
             flares.append(SignalSource('flare:'+str(index),tuple(position),tuple(velocity),emission))
-        return SceneSnapshot(target,illum,thermal,tuple(flares),(),rcs)
+        sun=self.config.get('sun_direction')
+        if sun is not None:
+            if len(sun)!=3 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in sun) or not any(sun):
+                raise ValueError('sun_direction must be a finite nonzero world vector toward the sun (Y up)')
+            sun=tuple(float(x) for x in sun)
+        sun_visible=not any(a<=t<b for a,b in self.config.get('sun_occluded_intervals',[]))
+        extent=float(self.config.get('target_ir_extent_m',0.))
+        if not math.isfinite(extent) or extent<0:raise ValueError('target_ir_extent_m must be finite and nonnegative')
+        return SceneSnapshot(target,illum,thermal,tuple(flares),(),rcs,
+            sun_direction=sun,sun_visible=sun_visible,target_ir_extent_m=extent)
 
 
 class ReconstructedRuntime:
@@ -155,7 +169,7 @@ class ReconstructedRuntime:
         if self.birth_designation is not None:
             self.ins=dict(p=list(self.birth_designation['position_m']),v=list(self.birth_designation['velocity_mps']),error=[0.,0.,0.])
         body=self.body();snap=self.snapshot(0.,body)
-        if self.kind=='ir':self.seeker=InfraredSeeker(raw)
+        if self.kind=='ir':self.seeker=InfraredSeeker(raw,settings=scenario.get('ir_seeker_settings'))
         elif self.kind=='sarh':self.seeker=SemiActiveSeeker(raw,defaults=p.radar_defaults(),response_model=self.responses)
         else:
             if snap.target_rcs_m2 is None:raise ValueError('Radar scene needs original target_airframe scales, a documented target_aircraft, or explicit target_rcs_m2')

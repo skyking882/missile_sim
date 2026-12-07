@@ -205,4 +205,135 @@ class AircraftInfraredSignature:
         return self.components(time_s,target,missile)['bands']
 
 
-__all__ = ['AircraftEngineState', 'AircraftInfraredSignature']
+C0 = 24034.501953125
+# Native aircraft optical signature (enum 4 branch of .86 143FBDCD0; dev
+# 2.62.0.20 0x3CD9690) and per-engine outputs (.86 142FAD930; dev 0x2EB3BA0).
+T0_K = 288.1600036621094                         # 140EE5B79 / dev 0xF6E5EE
+TEMPERATURE_POLY = (3.973060151474887e-18, -5.711039686951899e-14,
+                    2.180689934183633e-10, -2.277120074722916e-05)  # 143FBE286..E2EF
+TEMPERATURE_ALTITUDE_CLAMP_M = 18300.            # 143FBE286 min(h, 18300)
+MACH_HEATING = .17000000178813934                # 143FBE2DB (0.2 x 0.85 recovery)
+
+
+def native_temperature_ratio(altitude_m):
+    """Ambient temperature / 288.16 K, the native quartic (Horner) form."""
+    z = min(altitude_m, TEMPERATURE_ALTITUDE_CLAMP_M)
+    a, b, c, d = TEMPERATURE_POLY
+    return (((a*z+b)*z+c)*z+d)*z+1.
+
+
+def _table_interp(nodes, x):
+    """Endpoint-clamped linear table; an empty table gives 0 (143FBE957..)."""
+    if not nodes:
+        return 0.
+    return _interp(sorted(nodes), x)
+
+
+class NativeAircraftInfraredSignature(AircraftInfraredSignature):
+    """Bands 0/1/7 with the native signature structure, emitted as I_k/C0.
+
+    Recovered (both .86 and 2.62.0.20):
+      * engine band 0 = sum_e aspect_e(c)*(thrustKgsToInfraRedBrightness*T_base
+        + horsePowersToInfraRedBrightness*P_e);
+      * afterburner band 7 only for Afterburner Type 3 (142FADABF/142FADB46):
+        afterburnerThrustKgsToInfraRedBrightness*(ABmult-1)*T_base, i.e. the
+        afterburner increment; any other type puts ABmult*T_base into band 0;
+      * aspect: front/side/rear knots, linear in the rear cosine c;
+      * airframe band 1 = airframeInfraRedBrightnessMult * Span * Length *
+        [K_T*T0*tau(h)*(1+0.17 M^2)]^p * L(h), K_T=1/(T0*(1+0.17*MachBase^2)),
+        tau the quartic above, L the altitude table (endpoint clamp). The two
+        size fields are the same unit fields the radar body RCS formula
+        0.0140697*(Length+Span)^1.9 reads (dev 0x3CD91BA);
+      * the seeker side divides by C0 (loader max(1,R^2)/C0), so the scene
+        band value is I/C0 with no other normalization.
+    Still assumed (inputs, not recovered):
+      * base/afterburner thrust from the legacy FM table model above;
+      * jet horsepower term P_e = 0 and the (omega/omega_max)^2 spool factor 1;
+      * Afterburner.Type supplied by the caller (3 for every afterburning jet
+        FM checked in 2.61.0.64/2.62.0.21) because the frozen 2.59.0.27 field
+        subset does not carry it;
+      * exhaust axis = body -X (nozzle Direction fields not converted);
+      * Mach from the repository standard atmosphere.
+    """
+    def __init__(self, aircraft_model, *, engine_state=None, forward_world=None,
+                 version='2.59.0.27', project_dir=None, afterburner_type=3,
+                 airframe_dimensions=None):
+        super().__init__(aircraft_model, engine_state=engine_state, forward_world=forward_world,
+                         version=version, project_dir=project_dir)
+        if isinstance(afterburner_type, bool) or not isinstance(afterburner_type, int):
+            raise ValueError('afterburner_type must be the integer Afterburner.Type of the FM')
+        self.afterburner_type = afterburner_type
+        if airframe_dimensions is None:
+            from .responses import aircraft_inputs
+            dims = aircraft_inputs(self.aircraft_model)
+            airframe_dimensions = (dims['span'], dims['length'])
+        span, length = (float(x) for x in airframe_dimensions)
+        if not all(math.isfinite(x) and x > 0 for x in (span, length)):
+            raise ValueError('Airframe span and length must be positive')
+        self.span, self.length = span, length
+        s = self.constants
+        base = s['airframeInfraRedTemperatureMachBase']
+        self.k_t = 1./((1.+MACH_HEATING*base*base)*T0_K)
+        self.altitude_table = [tuple(v) for k, v in sorted(s.items())
+                               if k.startswith('airframeInfraRedTemperatureRatioToBrightnessMult')
+                               and k[len('airframeInfraRedTemperatureRatioToBrightnessMult'):].isdigit()]
+        self.provenance = dict(self.provenance, kind='native_structure_producer',
+            evidence_level='structure recovered; thrust state assumed',
+            native_engine_producer='.86 142FAD930 / dev 0x2EB3BA0 (Type 3 split, increment in band 7)',
+            native_signature='.86 143FBDCD0 enum 4 / dev 0x3CD9690',
+            optical_contract_mapping='I_k/C0, C0=24034.501953125 (seeker loader max(1,R^2)/C0)',
+            afterburner_type=afterburner_type, airframe_span_m=span, airframe_length_m=length,
+            assumptions=['legacy FM table thrust for base and afterburner totals',
+                'jet horsepower term and spool (omega/omega_max)^2 factor not applied',
+                'Afterburner.Type supplied by caller', 'exhaust axis = body -X',
+                'Mach from repository standard atmosphere'])
+
+    def components(self, time_s, target, missile):
+        controls = self.engine_state(time_s) if callable(self.engine_state) else self.engine_state
+        if not isinstance(controls, AircraftEngineState):
+            raise ValueError('engine_state(t) must return AircraftEngineState')
+        q = getattr(target, 'orientation', None)
+        if q is None: q = getattr(target, 'q', None)
+        forward = tuple(row[0] for row in matrix(q)) if q is not None else self.forward_world(time_s, target) if callable(self.forward_world) else self.forward_world
+        if forward is None:
+            raise ValueError('Aircraft IR aspect needs scene body orientation or explicit forward_world; velocity is not attitude')
+        forward = tuple(float(x) for x in forward)
+        if len(forward) != 3 or not all(math.isfinite(x) for x in forward) or norm(forward) == 0:
+            raise ValueError('Aircraft IR aspect needs a finite nonzero body forward direction')
+        to_observer = sub(missile.position, target.position)
+        rear = 0. if norm(to_observer) == 0 else -dot(scale(forward, 1/norm(forward)), scale(to_observer, 1/norm(to_observer)))
+        s, conv = self.constants, self.conversion
+        altitude, speed = target.position[1], norm(target.velocity)
+        engine, afterburner = 0., 0.
+        if controls.running:
+            for main in self.engines:
+                table = main['ThrustMax']
+                power = main['MinThrMult']+(main['MaxThrMult']-main['MinThrMult'])*controls.throttle
+                base = table['ThrustMax0']*_coefficient(table, 'ThrustMaxCoeff', altitude, speed*3.6)*power
+                total = base
+                if controls.afterburner:
+                    total = max(base, table['ThrustMax0']*_coefficient(table, 'ThrAftMaxCoeff', altitude, speed*3.6)
+                                *main['AfterburnerBoost']*power)
+                if self.afterburner_type == 3:
+                    engine += conv['thrustKgsToInfraRedBrightness']*base
+                    afterburner += conv['afterburnerThrustKgsToInfraRedBrightness']*(total-base)
+                else:
+                    engine += conv['thrustKgsToInfraRedBrightness']*total
+        engine *= self._aspect('engineInfraRedBrightnessAspectMult', rear)
+        afterburner *= self._aspect('engineAfterburnerInfraRedBrightnessAspectMult', rear)
+        mach = speed/StandardAtmosphere().sample(altitude).speed_of_sound_mps
+        heat = self.k_t*T0_K*native_temperature_ratio(altitude)*(1.+MACH_HEATING*mach*mach)
+        airframe = (s['airframeInfraRedBrightnessMult']*self.span*self.length
+                    *heat**s['airframeInfraRedTemperatureRatioToBrightnessPwr']
+                    *_table_interp(self.altitude_table, altitude))
+        masks = [s['engineInfraRedBrightnessSourcesMask'], s['airframeInfraRedBrightnessSourcesMask'],
+                 s['engineAfterburnerInfraRedBrightnessSourcesMask']]
+        if masks != [1, 2, 128]:
+            raise ValueError('Unsupported aircraft IR source-mask mapping in frozen game data')
+        return dict(engine_brightness=engine, afterburner_brightness=afterburner,
+                    airframe_brightness=airframe, mach=mach,
+                    bands={0: engine/C0, 1: airframe/C0, 7: afterburner/C0})
+
+
+__all__ = ['AircraftEngineState', 'AircraftInfraredSignature', 'NativeAircraftInfraredSignature',
+           'native_temperature_ratio']

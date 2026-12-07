@@ -43,6 +43,8 @@ class SignalSource:
     emission: dict = field(default_factory=dict)
     rcs_m2: float = 0.
     present: bool = True
+    # Optional IR physical extent (m); 0 keeps the point-source behaviour.
+    ir_extent_m: float = 0.
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,11 @@ class SceneSnapshot:
     flares: tuple = ()
     chaff: tuple = ()
     target_rcs_m2: float | None = None
+    # Optional IR scene inputs. sun_direction is a world unit vector toward the
+    # sun (Y up); sun_visible stands in for the native world ray test.
+    sun_direction: tuple | None = None
+    sun_visible: bool = True
+    target_ir_extent_m: float = 0.
 
 
 @dataclass

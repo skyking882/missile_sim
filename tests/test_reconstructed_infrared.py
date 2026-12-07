@@ -174,10 +174,12 @@ class TestReconstructedInfrared(unittest.TestCase):
         self.assertAlmostEqual(ir.p['filterAlpha'], .85)
         self.assertAlmostEqual(ir.p['filterBetta'], .2)
         assert ir.p['trackResetTimeMax'] == 1000.
-        for unsupported in ({'targetsResolution': True}, {'scanHalfSector': 30.},
+        for unsupported in ({'scanHalfSector': 30.},
                             {'mandatoryDesignationSources': True},
                             {'targetSignatureType': 'visual'}):
             with self.assertRaises(NotImplementedError): seeker(**unsupported)
+        with self.assertRaises(NotImplementedError):
+            InfraredSeeker({'guidance': {'opticalSeeker': {}}}, settings={'difficulty': 'arcade'})
 
     def test_loss_restores_acquisition_cone_and_threshold_equality_clears_timer(self):
         ir = seeker(fov=40., lockAngleMax=5., prolongationTimeMax=.01,

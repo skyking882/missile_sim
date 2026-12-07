@@ -16,11 +16,13 @@ python -m missile_gui.server
 
 命令默认使用包内演示场景，其中 Su-30MKM 雷达签名、虚拟红外波段强度和独立 PD 照射平台均为明确的场景输入；红外波段值不是实测 Su-30 热源。使用 `--input scene.json --output result.json` 可运行自定义场景。Python 入口为 `simulate(load_profile(missile_id), scene)`，`load_profile` 来自 `aim120_model.reconstructed`。
 
-红外默认要求显式 `target_ir`，每个值为传播前的方向签名 `I_k/C0`，`C0=24034.501953125` 为游戏内部标度，并非瓦。飞机名称本身不提供红外强度。可选 `infrared_source="legacy_fm_approximation"` 使用旧 FM 热源近似，但其强度单位映射未经标定，必须同时提供 `target_engine` 的 `throttle`、`afterburner` 和 `running`。红外观测仅提供角度与角速度，PN 使用导弹自身速度。
+红外默认要求显式 `target_ir`，每个值为传播前的方向签名 `I_k/C0`，`C0=24034.501953125` 为游戏内部标度，并非瓦。飞机名称本身不提供红外强度。可选 `infrared_source="legacy_fm_approximation"` 使用旧 FM 热源近似，但其强度单位映射未经标定，必须同时提供 `target_engine` 的 `throttle`、`afterburner` 和 `running`。可选 `infrared_source="native_fm_structure"` 使用按原生结构重建的飞机签名：直接输出 `I_k/C0`，加力类型 3 时加力增量单独进入波段 7，机体项为翼展×机长×温度十次方×高度系数；推力仍沿用旧 FM 表近似，`target_engine.afterburner_type` 默认 3。红外观测仅提供角度与角速度，PN 使用导弹自身速度。
+
+红外导引头还重建了：亮度低于原生门槛（`max(1,R²)/C0 < 5e-5`，即 rangeBand 为 0）的波段直接忽略；`targetsResolution` 门外分团与"离预测视线最近的一团"选择；太阳（场景 `sun_direction` 指向太阳的世界单位向量、`sun_occluded_intervals` 代替原生遮挡射线；强度与距离无关，`minAngleToSun` 处降到计入门槛）；每次有效测量的最多 8 个贡献者及信号占比（结果元数据 `contributors`）；目标尺寸 `target_ir_extent_m` 参与跟踪门与分团。`ir_seeker_settings={"difficulty": "realistic"}` 使用历史性能（RB）难度的 10 rad/s 跟踪角速度上限（街机同样如此，但街机单目标跟踪模式未重建），默认 `simulator` 使用 `rateMax`。机制、地址与仍属假设的部分见 [docs/IR_NATIVE_RECONSTRUCTION.md](docs/IR_NATIVE_RECONSTRUCTION.md)。
 
 SARH 要求显式 `illuminator` 提供 PD 照射；其关闭、过期或失配会影响跟踪状态。回波强度采用双程信号近似，结果中的 `SARH_signal_model` 和 `bistatic.signal_model_status` 会标示这一模型性质。雷达目标可使用 `target_aircraft`、`target_airframe={length,span,aspects}` 或显式 `target_rcs_m2`；`birth_designation`、`virtual_datalink` 需要场景显式给出。场景可指定机体四元数姿态。
 
-包内保留 **2.59.0.80 JSON 解码 `.blk`** 的 233 个资源变体、126 个实体，以及 122 份 2.59.0.27 转换 profile。可选旧 FM 热源近似使用冻结的 2.59.0.27 飞机/FM 字段。当前支持零扫描扇区、相对 Doppler 主动雷达、显式 PD 半主动照射，以及点热源红外、门控和 IRCCM。TVC、指令/驾束、CW/绝对 Doppler、雷达扫描/杂波频谱、SARH 箔条关联、IR 有限目标/遮挡/太阳背景尚不支持；PD 照射平台由独立场景输入提供。
+包内保留 **2.59.0.80 JSON 解码 `.blk`** 的 233 个资源变体、126 个实体，以及 122 份 2.59.0.27 转换 profile。可选旧 FM 热源近似使用冻结的 2.59.0.27 飞机/FM 字段。当前支持零扫描扇区、相对 Doppler 主动雷达、显式 PD 半主动照射，以及红外门控、IRCCM、多目标分辨、太阳与目标尺寸。TVC、指令/驾束、CW/绝对 Doppler、雷达扫描/杂波频谱、SARH 箔条关联、IR 有限尺寸边缘响应、世界遮挡射线（由场景给出）、天空背景、扇区扫描与街机单目标跟踪模式尚不支持；PD 照射平台由独立场景输入提供。
 
 旧模型可通过 `model_mode="legacy_surface"` 或 `model_mode="legacy_h2"` 显式选择；下文 1.1.x 说明适用于这些模式。
 
